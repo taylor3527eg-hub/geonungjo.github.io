@@ -100,7 +100,7 @@
 #dynamics > .miracle-dynamics-main { display: grid; grid-template-columns: minmax(0, .35fr) minmax(0, .25fr) minmax(0, .4fr); align-items: start; gap: 24px; margin-top: 25px; }
 #dynamics .miracle-dynamics-main > * { min-width: 0; }
 #dynamics .miracle-dynamics-copy > .miracle-section-title { margin-top: 0; }
-#dynamics .miracle-dynamics-model { width: 100%; max-width: 300px; justify-self: center; }
+#dynamics .miracle-dynamics-model { width: fit-content; max-width: min(100%, 300px); justify-self: center; }
 #dynamics .miracle-dynamics-model .miracle-image { width: fit-content; }
 #dynamics .miracle-dynamics-model .miracle-image img { width: auto; max-width: 100%; height: auto; max-height: 326.7px; }
 #dynamics .miracle-motion-panel { align-self: center; }
