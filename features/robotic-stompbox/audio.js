@@ -4,7 +4,8 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
   const status = root.querySelector('[data-audio-status]');
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   const events = new AbortController();
-  let context, graph, buffer, loading, voice;
+  let context, graph, buffer, loading, voice, unlockSource;
+  let audioSession, previousSessionType;
   let enabled = true, pedalOn = false, destroyed = false, failed = false;
   let offset = 0, force = 0, lastGain = -1;
   let parameters = { ...reference };
@@ -18,7 +19,9 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
     button.disabled = destroyed || !AudioContextClass;
     const running = context?.state === 'running';
     button.textContent = !AudioContextClass ? 'Audio unavailable'
-      : enabled && context && !running && !loading ? 'Resume Audio' : enabled ? 'Mute Audio' : 'Unmute Audio';
+      : enabled && !context ? 'Enable Audio'
+      : enabled && !running ? 'Resume Audio'
+      : enabled && failed ? 'Retry Audio' : enabled ? 'Mute Audio' : 'Unmute Audio';
     button.setAttribute('aria-pressed', String(enabled && Boolean(AudioContextClass)));
     if (status) {
       const ready = Boolean(AudioContextClass && enabled && !destroyed && !loading && !failed && running && buffer);
@@ -159,7 +162,7 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
   }
 
   function startVoice() {
-    if (voice || !buffer || !enabled || !pedalOn || context.state !== 'running' || destroyed) return;
+    if (voice || !graph || !buffer || !enabled || !pedalOn || context.state !== 'running' || destroyed) return;
     const source = context.createBufferSource(), gate = context.createGain();
     const now = context.currentTime;
     source.buffer = buffer;
@@ -185,40 +188,84 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
     render();
   }
 
-  async function unlock() {
-    if (destroyed || loading || !AudioContextClass) return;
+  function usePlaybackSession() {
+    // Safari can otherwise route Web Audio as ambient sound (silent on mute).
+    // Feature detection keeps browsers without AudioSession on the existing path.
     try {
+      const session = navigator.audioSession;
+      if (!session || session.type === 'play-and-record') return;
+      if (!audioSession) { audioSession = session; previousSessionType = session.type; }
+      session.type = 'playback';
+    } catch { /* AudioSession is optional; never block Web Audio activation. */ }
+  }
+
+  function primeOutput() {
+    // Start a silent, single-frame source inside the trusted gesture, before
+    // fetch/decode completes. This unlocks the output path on mobile WebKit.
+    if (unlockSource) {
+      try { unlockSource.stop(); } catch { /* Already ended. */ }
+      unlockSource.disconnect();
+    }
+    const source = context.createBufferSource();
+    source.buffer = context.createBuffer(1, 1, context.sampleRate);
+    source.connect(context.destination);
+    source.onended = () => {
+      source.disconnect();
+      if (unlockSource === source) unlockSource = null;
+    };
+    unlockSource = source;
+    source.start(0);
+  }
+
+  function loadRecording() {
+    if (buffer || loading) return;
+    loading = (async () => {
+      const response = await fetch(sourceUrl, { signal: events.signal });
+      if (!response.ok) throw new Error(`Audio request failed (${response.status}).`);
+      const decoded = await context.decodeAudioData(await response.arrayBuffer());
+      if (destroyed) return;
+      // Preserve timbre; a conservative linear trim handles MP3 sample overshoots.
+      let peak = 1;
+      for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+        const samples = decoded.getChannelData(channel);
+        for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+      }
+      if (peak > 1) for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+        const samples = decoded.getChannelData(channel);
+        for (let i = 0; i < samples.length; i++) samples[i] /= peak;
+      }
+      buffer = decoded;
+    })().then(() => {
+      loading = null;
+      if (!destroyed) syncPlayback();
+    }).catch(() => {
+      loading = null;
+      failed = true;
+      if (!destroyed) { pauseVoice(); applyVolume(); render(); }
+    });
+  }
+
+  function unlock() {
+    if (destroyed || !AudioContextClass) return;
+    try {
+      usePlaybackSession();
       if (!context) {
         context = new AudioContextClass();
-        graph = buildGraph();
         context.addEventListener('statechange', () => { if (!destroyed) syncPlayback(); }, { signal: events.signal });
-        applyParameters();
       }
       failed = false;
-      // Resume directly in the click/key gesture, before any asynchronous loading.
+      // Retry resume in every trusted gesture, even if an earlier resume is
+      // still pending. Loading the recording must not block that retry.
       const resume = context.resume();
-      loading = (async () => {
-        await resume;
-        if (!buffer) {
-          const response = await fetch(sourceUrl, { signal: events.signal });
-          if (!response.ok) throw new Error(`Audio request failed (${response.status}).`);
-          buffer = await context.decodeAudioData(await response.arrayBuffer());
-          // Preserve timbre; a conservative linear trim handles MP3 sample overshoots.
-          let peak = 1;
-          for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
-            const samples = buffer.getChannelData(channel);
-            for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
-          }
-          if (peak > 1) for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
-            const samples = buffer.getChannelData(channel);
-            for (let i = 0; i < samples.length; i++) samples[i] /= peak;
-          }
-        }
-      })();
-      render();
-      await loading;
-      loading = null;
-      if (destroyed) return;
+      void resume.then(() => { if (!destroyed) syncPlayback(); }).catch(() => {
+        if (!destroyed && context.state !== 'running') { failed = true; syncPlayback(); }
+      });
+      primeOutput();
+      if (!graph) {
+        graph = buildGraph();
+        applyParameters();
+      }
+      loadRecording();
       syncPlayback();
     } catch (error) {
       loading = null;
@@ -228,7 +275,7 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
   }
 
   button?.addEventListener('click', () => {
-    if (enabled && context && context.state !== 'running' && !loading) {
+    if (enabled && (!context || context.state !== 'running' || failed)) {
       void unlock();
     } else if (enabled) {
       enabled = false;
@@ -241,11 +288,14 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
   }, { signal: events.signal });
   const unlockOnGesture = event => {
     if (event.isTrusted === false || event.target?.closest?.('[data-enable-audio]')) return;
+    if (event.type === 'pointerup' && event.pointerType === 'mouse') return;
     if (event.type === 'keydown' && (event.ctrlKey || event.metaKey || event.altKey
       || ['Shift', 'Control', 'Alt', 'Meta', 'Escape', 'Tab'].includes(event.key))) return;
     if (enabled && (!buffer || context?.state !== 'running')) void unlock();
   };
   document.addEventListener('click', unlockOnGesture, { capture: true, signal: events.signal });
+  document.addEventListener('pointerup', unlockOnGesture, { capture: true, passive: true, signal: events.signal });
+  document.addEventListener('touchend', unlockOnGesture, { capture: true, passive: true, signal: events.signal });
   document.addEventListener('keydown', unlockOnGesture, { signal: events.signal });
   render();
 
@@ -258,12 +308,21 @@ export function createStompboxAudio({ root, sourceUrl, reference, ranges }) {
       enabled = false;
       events.abort();
       pauseVoice();
+      if (unlockSource) {
+        unlockSource.onended = null;
+        try { unlockSource.stop(); } catch { /* Already ended. */ }
+        unlockSource.disconnect();
+        unlockSource = null;
+      }
       for (const current of voices) {
         current.source.onended = null;
         try { current.source.stop(); } catch { /* Already stopped. */ }
         current.source.disconnect(); current.gate.disconnect();
       }
       voices.clear();
+      try {
+        if (audioSession?.type === 'playback') audioSession.type = previousSessionType;
+      } catch { /* The optional session may no longer be available. */ }
       if (context && context.state !== 'closed') void context.close().catch(() => {});
     },
   };

@@ -1,4 +1,4 @@
-import { createStompboxAudio } from './audio.js?v=ccb56050337d';
+import { createStompboxAudio } from './audio.js?v=e789b5c29187';
 
 /* Two-link planar dynamics, SI units. Angles are relative to the downward
    vertical; q2 is relative to q1. Gravity is assumed fully compensated.

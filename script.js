@@ -1,4 +1,4 @@
-import { initRoboticStompbox } from './features/robotic-stompbox/script.js?v=4afd379c80a2';
+import { initRoboticStompbox } from './features/robotic-stompbox/script.js?v=825f551e1e9d';
 
 // Homepage features are initialized here, inside the same document.
 initRoboticStompbox(document.querySelector('[data-robotic-stompbox]'));
